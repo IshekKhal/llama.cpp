@@ -376,11 +376,8 @@ static inline int32x4_t ggml_i2_s_mmla_32(int8x16_t          l0,
     const int8x16_t y11 = vld1q_s8(y1->qs + 16);
 
     const int8x16_t r0 = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(y00), vreinterpretq_s64_s8(y10)));
-
     const int8x16_t r1 = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(y00), vreinterpretq_s64_s8(y10)));
-
     const int8x16_t r2 = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(y01), vreinterpretq_s64_s8(y11)));
-
     const int8x16_t r3 = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(y01), vreinterpretq_s64_s8(y11)));
 
     int32x4_t acc = vdupq_n_s32(0);
@@ -410,12 +407,9 @@ static inline i2_s_packed_pair i2_s_pack_weight_pair(const uint8_t * x0, const u
 
     return (i2_s_packed_pair) {
         .v = { vreinterpretq_u8_u64(vzip1q_u64(vreinterpretq_u64_u8(a0), vreinterpretq_u64_u8(b0))),
-
-              vreinterpretq_u8_u64(vzip2q_u64(vreinterpretq_u64_u8(a0), vreinterpretq_u64_u8(b0))),
-
-              vreinterpretq_u8_u64(vzip1q_u64(vreinterpretq_u64_u8(a1), vreinterpretq_u64_u8(b1))),
-
-              vreinterpretq_u8_u64(vzip2q_u64(vreinterpretq_u64_u8(a1), vreinterpretq_u64_u8(b1))) }
+               vreinterpretq_u8_u64(vzip2q_u64(vreinterpretq_u64_u8(a0), vreinterpretq_u64_u8(b0))),
+               vreinterpretq_u8_u64(vzip1q_u64(vreinterpretq_u64_u8(a1), vreinterpretq_u64_u8(b1))),
+               vreinterpretq_u8_u64(vzip2q_u64(vreinterpretq_u64_u8(a1), vreinterpretq_u64_u8(b1))) }
     };
 }
 
@@ -425,12 +419,9 @@ static inline i2_s_mmla_operand i2_s_unpack_weight_pair(i2_s_packed_pair p) {
 
     return (i2_s_mmla_operand) {
         .v = { vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p.v[0], 6)), one),
-
-              vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p.v[1], 6)), one),
-
-              vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p.v[2], 6)), one),
-
-              vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p.v[3], 6)), one) }
+               vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p.v[1], 6)), one),
+               vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p.v[2], 6)), one),
+               vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p.v[3], 6)), one) }
     };
 }
 
@@ -450,12 +441,9 @@ static inline i2_s_mmla_operand i2_s_pack_activation_pair(const block_q8_0 * y0,
 
     return (i2_s_mmla_operand) {
         .v = { vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(a0), vreinterpretq_s64_s8(b0))),
-
-              vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(a0), vreinterpretq_s64_s8(b0))),
-
-              vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(a1), vreinterpretq_s64_s8(b1))),
-
-              vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(a1), vreinterpretq_s64_s8(b1))) }
+               vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(a0), vreinterpretq_s64_s8(b0))),
+               vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(a1), vreinterpretq_s64_s8(b1))),
+               vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(a1), vreinterpretq_s64_s8(b1))) }
     };
 }
 
@@ -550,7 +538,6 @@ void ggml_vec_dot_i2_s_q8_0_packed4(int          n,
             const int idx = blk * 4 + k;
 
             const i2_s_mmla_operand l01 = i2_s_unpack_weight_pair(p01);
-
             const i2_s_mmla_operand l23 = i2_s_unpack_weight_pair(p23);
 
             i2_s_prepacked_pair a01, a23;
@@ -691,11 +678,8 @@ void ggml_vec_dot_i2_s_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
         const uint8_t * x3 = x0 + 3 * bx;
 
         const block_q8_0 * y0 = (const block_q8_0 *) vy;
-
         const block_q8_0 * y1 = (const block_q8_0 *) ((const uint8_t *) vy + by);
-
         const block_q8_0 * y2 = (const block_q8_0 *) ((const uint8_t *) vy + 2 * by);
-
         const block_q8_0 * y3 = (const block_q8_0 *) ((const uint8_t *) vy + 3 * by);
 
         // Four independent 2x2 output tiles.
@@ -713,15 +697,11 @@ void ggml_vec_dot_i2_s_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
                 const int idx = blk * 4 + k;
 
                 const i2_s_mmla_operand l01 = i2_s_unpack_weight_pair(p01);
-
                 const i2_s_mmla_operand l23 = i2_s_unpack_weight_pair(p23);
-
                 const i2_s_mmla_operand r01 = i2_s_pack_activation_pair(&y0[idx], &y1[idx]);
-
                 const i2_s_mmla_operand r23 = i2_s_pack_activation_pair(&y2[idx], &y3[idx]);
 
                 const float32x4_t d01 = i2_s_activation_scales(&y0[idx], &y1[idx]);
-
                 const float32x4_t d23 = i2_s_activation_scales(&y2[idx], &y3[idx]);
 
                 // W0,W1 x A0,A1
@@ -754,7 +734,6 @@ void ggml_vec_dot_i2_s_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
         const uint8_t * x1 = x0 + bx;
 
         const block_q8_0 * y0 = (const block_q8_0 *) vy;
-
         const block_q8_0 * y1 = (const block_q8_0 *) ((const uint8_t *) vy + by);
 
         const int8x16_t one  = vdupq_n_s8(1);
@@ -769,20 +748,14 @@ void ggml_vec_dot_i2_s_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
             // Interleave packed weights BEFORE unpacking.
             uint8x16_t p0 = vreinterpretq_u8_u64(vzip1q_u64(vreinterpretq_u64_u8(a0), vreinterpretq_u64_u8(b0)));
-
             uint8x16_t p1 = vreinterpretq_u8_u64(vzip2q_u64(vreinterpretq_u64_u8(a0), vreinterpretq_u64_u8(b0)));
-
             uint8x16_t p2 = vreinterpretq_u8_u64(vzip1q_u64(vreinterpretq_u64_u8(a1), vreinterpretq_u64_u8(b1)));
-
             uint8x16_t p3 = vreinterpretq_u8_u64(vzip2q_u64(vreinterpretq_u64_u8(a1), vreinterpretq_u64_u8(b1)));
 
             for (int k = 0; k < 4; ++k) {
                 const int8x16_t l0 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p0, 6)), one);
-
                 const int8x16_t l1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p1, 6)), one);
-
                 const int8x16_t l2 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p2, 6)), one);
-
                 const int8x16_t l3 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p3, 6)), one);
 
                 const block_q8_0 * ya = &y0[blk * 4 + k];

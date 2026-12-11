@@ -1179,7 +1179,6 @@ void ggml_set_f32_nd(const struct ggml_tensor * tensor, int i0, int i1, int i2, 
 // ggml_compute_forward_mul_mat
 
 #if defined(__ARM_FEATURE_MATMUL_INT8)
-// First experiment: ordinary 2D I2_S x F32 matmul only.
 // The original Q8_0 buffer stays intact for all fallback paths.
 static bool ggml_i2_s_packed4_eligible(const struct ggml_tensor * dst) {
     const struct ggml_tensor * a = dst->src[0];
@@ -1561,7 +1560,7 @@ UseGgmlGemm2:;
         const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
         // dot kernels can handle 1 row and col at a time, but mmla kernels can process 2 or 4 rows and cols
-        // now we adaptively chuncking by as most 4x4 cunks with 2x2 and 1x1 when needed
+        // now we adaptively chunking by as most 4x4 chunks with 2x2 and 1x1 when needed
         if (src0->type == GGML_TYPE_I2_S && vec_dot_num_rows == 4 && ne11 >= 2) {
             // Process each activation slice independently,
             // without crossing higher-dimensional boundaries.

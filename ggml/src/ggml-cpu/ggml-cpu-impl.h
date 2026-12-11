@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-// Experimental I2_S 4x4 activation packing (80 bytes per pair per Q8_0 block).
+// I2_S 4x4 activation packing (80 bytes per pair per Q8_0 block).
 #if defined(__ARM_FEATURE_MATMUL_INT8)
 #    define GGML_I2_S_PACKED4_BLOCK_BYTES 160
 

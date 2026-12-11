@@ -419,10 +419,10 @@ static bool ggml_backend_blas_device_supports_op(ggml_backend_dev_t dev, const s
             // TODO: find the optimal value
             const int64_t min_batch = 32;
 
-	    // Keep I2_S tensors on the native CPU path.
-	    if (src0->type == GGML_TYPE_I2_S) {
-	      return false;
-	    }
+            // Keep I2_S tensors on the native CPU path.
+            if (src0->type == GGML_TYPE_I2_S) {
+                return false;
+            }
 
             // default back to CPU fast path
             // see: https://github.com/ggml-org/llama.cpp/issues/25565
