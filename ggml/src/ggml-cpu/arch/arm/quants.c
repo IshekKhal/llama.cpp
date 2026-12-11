@@ -362,12 +362,462 @@ void ggml_vec_dot_pq2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     *s = sumf;
 }
 
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+
+static inline int32x4_t ggml_i2_s_mmla_32(int8x16_t          l0,
+                                          int8x16_t          l1,
+                                          int8x16_t          l2,
+                                          int8x16_t          l3,
+                                          const block_q8_0 * y0,
+                                          const block_q8_0 * y1) {
+    const int8x16_t y00 = vld1q_s8(y0->qs);
+    const int8x16_t y01 = vld1q_s8(y0->qs + 16);
+    const int8x16_t y10 = vld1q_s8(y1->qs);
+    const int8x16_t y11 = vld1q_s8(y1->qs + 16);
+
+    const int8x16_t r0 = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(y00), vreinterpretq_s64_s8(y10)));
+
+    const int8x16_t r1 = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(y00), vreinterpretq_s64_s8(y10)));
+
+    const int8x16_t r2 = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(y01), vreinterpretq_s64_s8(y11)));
+
+    const int8x16_t r3 = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(y01), vreinterpretq_s64_s8(y11)));
+
+    int32x4_t acc = vdupq_n_s32(0);
+
+    acc = vmmlaq_s32(acc, l0, r0);
+    acc = vmmlaq_s32(acc, l1, r1);
+    acc = vmmlaq_s32(acc, l2, r2);
+    acc = vmmlaq_s32(acc, l3, r3);
+
+    return acc;
+}
+
+typedef struct {
+    uint8x16_t v[4];
+} i2_s_packed_pair;
+
+typedef struct {
+    int8x16_t v[4];
+} i2_s_mmla_operand;
+
+// Interleave two packed I2_S weight rows.
+static inline i2_s_packed_pair i2_s_pack_weight_pair(const uint8_t * x0, const uint8_t * x1) {
+    const uint8x16_t a0 = vld1q_u8(x0);
+    const uint8x16_t a1 = vld1q_u8(x0 + 16);
+    const uint8x16_t b0 = vld1q_u8(x1);
+    const uint8x16_t b1 = vld1q_u8(x1 + 16);
+
+    return (i2_s_packed_pair) {
+        .v = { vreinterpretq_u8_u64(vzip1q_u64(vreinterpretq_u64_u8(a0), vreinterpretq_u64_u8(b0))),
+
+              vreinterpretq_u8_u64(vzip2q_u64(vreinterpretq_u64_u8(a0), vreinterpretq_u64_u8(b0))),
+
+              vreinterpretq_u8_u64(vzip1q_u64(vreinterpretq_u64_u8(a1), vreinterpretq_u64_u8(b1))),
+
+              vreinterpretq_u8_u64(vzip2q_u64(vreinterpretq_u64_u8(a1), vreinterpretq_u64_u8(b1))) }
+    };
+}
+
+// Decode the current 32-weight subblock.
+static inline i2_s_mmla_operand i2_s_unpack_weight_pair(i2_s_packed_pair p) {
+    const int8x16_t one = vdupq_n_s8(1);
+
+    return (i2_s_mmla_operand) {
+        .v = { vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p.v[0], 6)), one),
+
+              vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p.v[1], 6)), one),
+
+              vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p.v[2], 6)), one),
+
+              vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p.v[3], 6)), one) }
+    };
+}
+
+// Advance to the next two-bit plane.
+static inline i2_s_packed_pair i2_s_next_plane(i2_s_packed_pair p) {
+    return (i2_s_packed_pair) {
+        .v = { vshlq_n_u8(p.v[0], 2), vshlq_n_u8(p.v[1], 2), vshlq_n_u8(p.v[2], 2), vshlq_n_u8(p.v[3], 2) }
+    };
+}
+
+// Prepare two Q8_0 activation rows.
+static inline i2_s_mmla_operand i2_s_pack_activation_pair(const block_q8_0 * y0, const block_q8_0 * y1) {
+    const int8x16_t a0 = vld1q_s8(y0->qs);
+    const int8x16_t a1 = vld1q_s8(y0->qs + 16);
+    const int8x16_t b0 = vld1q_s8(y1->qs);
+    const int8x16_t b1 = vld1q_s8(y1->qs + 16);
+
+    return (i2_s_mmla_operand) {
+        .v = { vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(a0), vreinterpretq_s64_s8(b0))),
+
+              vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(a0), vreinterpretq_s64_s8(b0))),
+
+              vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(a1), vreinterpretq_s64_s8(b1))),
+
+              vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(a1), vreinterpretq_s64_s8(b1))) }
+    };
+}
+
+// Compute one 2x2 tile from prepared operands.
+static inline int32x4_t i2_s_mmla_tile(i2_s_mmla_operand l, i2_s_mmla_operand r) {
+    int32x4_t acc = vdupq_n_s32(0);
+
+    acc = vmmlaq_s32(acc, l.v[0], r.v[0]);
+    acc = vmmlaq_s32(acc, l.v[1], r.v[1]);
+    acc = vmmlaq_s32(acc, l.v[2], r.v[2]);
+    acc = vmmlaq_s32(acc, l.v[3], r.v[3]);
+
+    return acc;
+}
+
+// Construct per-activation FP32 scale vector.
+static inline float32x4_t i2_s_activation_scales(const block_q8_0 * y0, const block_q8_0 * y1) {
+    const float d0 = GGML_CPU_FP16_TO_FP32(y0->d);
+    const float d1 = GGML_CPU_FP16_TO_FP32(y1->d);
+
+    const float scales[4] = { d0, d1, d0, d1 };
+
+    return vld1q_f32(scales);
+}
+
+// Store one 2x2 tile using GGML output layout.
+static inline void i2_s_store_tile(float * s, size_t bs, float32x4_t sum) {
+    const float32x4_t reordered = vzip1q_f32(sum, vextq_f32(sum, sum, 2));
+
+    vst1_f32(s, vget_low_f32(reordered));
+    vst1_f32(s + bs, vget_high_f32(reordered));
+}
+
+#endif  // __ARM_FEATURE_MATMUL_INT8
+
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+typedef struct {
+    i2_s_mmla_operand operand;
+    float32x4_t       scales;
+} i2_s_prepacked_pair;
+
+_Static_assert(2 * sizeof(i2_s_prepacked_pair) == GGML_I2_S_PACKED4_BLOCK_BYTES,
+               "Unexpected I2_S packed activation layout");
+
+void ggml_i2_s_pack_activations4(int n, const void * vy, size_t by, void * packed) {
+    assert(n % 128 == 0);
+    const uint8_t * y = (const uint8_t *) vy;
+    for (int idx = 0; idx < n / QK8_0; ++idx) {
+        uint8_t * block = (uint8_t *) packed + (size_t) idx * GGML_I2_S_PACKED4_BLOCK_BYTES;
+        for (int pair = 0; pair < 2; ++pair) {
+            const block_q8_0 *        a = (const block_q8_0 *) (y + (2 * pair) * by);
+            const block_q8_0 *        b = (const block_q8_0 *) (y + (2 * pair + 1) * by);
+            const i2_s_prepacked_pair p = {
+                .operand = i2_s_pack_activation_pair(&a[idx], &b[idx]),
+                .scales  = i2_s_activation_scales(&a[idx], &b[idx]),
+            };
+            memcpy(block + pair * sizeof(p), &p, sizeof(p));
+        }
+    }
+}
+
+void ggml_vec_dot_i2_s_q8_0_packed4(int          n,
+                                    float *      s,
+                                    size_t       bs,
+                                    const void * vx,
+                                    size_t       bx,
+                                    const void * vy,
+                                    size_t       by,
+                                    const void * packed) {
+    assert(n % 128 == 0);
+    const int nb = n / 128;
+    (void) vy;
+    (void) by;
+
+    const uint8_t * x0 = (const uint8_t *) vx;
+    const uint8_t * x1 = x0 + bx;
+    const uint8_t * x2 = x0 + 2 * bx;
+    const uint8_t * x3 = x0 + 3 * bx;
+
+    // Four independent 2x2 output tiles.
+    float32x4_t sum00 = vdupq_n_f32(0.0f);
+    float32x4_t sum01 = vdupq_n_f32(0.0f);
+    float32x4_t sum10 = vdupq_n_f32(0.0f);
+    float32x4_t sum11 = vdupq_n_f32(0.0f);
+
+    for (int blk = 0; blk < nb; ++blk) {
+        i2_s_packed_pair p01 = i2_s_pack_weight_pair(x0 + blk * 32, x1 + blk * 32);
+
+        i2_s_packed_pair p23 = i2_s_pack_weight_pair(x2 + blk * 32, x3 + blk * 32);
+
+        for (int k = 0; k < 4; ++k) {
+            const int idx = blk * 4 + k;
+
+            const i2_s_mmla_operand l01 = i2_s_unpack_weight_pair(p01);
+
+            const i2_s_mmla_operand l23 = i2_s_unpack_weight_pair(p23);
+
+            i2_s_prepacked_pair a01, a23;
+            const uint8_t *     block = (const uint8_t *) packed + (size_t) idx * GGML_I2_S_PACKED4_BLOCK_BYTES;
+            memcpy(&a01, block, sizeof(a01));
+            memcpy(&a23, block + sizeof(a01), sizeof(a23));
+
+            const i2_s_mmla_operand r01 = a01.operand;
+            const i2_s_mmla_operand r23 = a23.operand;
+            const float32x4_t       d01 = a01.scales;
+            const float32x4_t       d23 = a23.scales;
+
+            // W0,W1 x A0,A1
+            sum00 = vmlaq_f32(sum00, vcvtq_f32_s32(i2_s_mmla_tile(l01, r01)), d01);
+
+            // W0,W1 x A2,A3
+            sum01 = vmlaq_f32(sum01, vcvtq_f32_s32(i2_s_mmla_tile(l01, r23)), d23);
+
+            // W2,W3 x A0,A1
+            sum10 = vmlaq_f32(sum10, vcvtq_f32_s32(i2_s_mmla_tile(l23, r01)), d01);
+
+            // W2,W3 x A2,A3
+            sum11 = vmlaq_f32(sum11, vcvtq_f32_s32(i2_s_mmla_tile(l23, r23)), d23);
+
+            p01 = i2_s_next_plane(p01);
+            p23 = i2_s_next_plane(p23);
+        }
+    }
+
+    i2_s_store_tile(s, bs, sum00);
+    i2_s_store_tile(s + 2 * bs, bs, sum01);
+    i2_s_store_tile(s + 2, bs, sum10);
+    i2_s_store_tile(s + 2 * bs + 2, bs, sum11);
+}
+
+// Four weight rows x eight activation rows.
+// Reuse each unpacked weight pair across four prepared activation pairs.
+// Keep the original PACKED4 group layout; no additional workspace.
+void ggml_vec_dot_i2_s_q8_0_packed4x8(int          n,
+                                      float *      s,
+                                      size_t       bs,
+                                      const void * vx,
+                                      size_t       bx,
+                                      const void * vy,
+                                      size_t       by,
+                                      const void * packed,
+                                      size_t       group_size) {
+    assert(n % 128 == 0);
+    assert(group_size == (size_t) (n / QK8_0) * GGML_I2_S_PACKED4_BLOCK_BYTES);
+    const int nb = n / 128;
+    (void) vy;
+    (void) by;
+
+    const uint8_t * x0     = (const uint8_t *) vx;
+    const uint8_t * x1     = x0 + bx;
+    const uint8_t * x2     = x0 + 2 * bx;
+    const uint8_t * x3     = x0 + 3 * bx;
+    const uint8_t * group0 = (const uint8_t *) packed;
+    const uint8_t * group1 = group0 + group_size;
+
+    float32x4_t sum00 = vdupq_n_f32(0.0f);
+    float32x4_t sum01 = vdupq_n_f32(0.0f);
+    float32x4_t sum02 = vdupq_n_f32(0.0f);
+    float32x4_t sum03 = vdupq_n_f32(0.0f);
+    float32x4_t sum10 = vdupq_n_f32(0.0f);
+    float32x4_t sum11 = vdupq_n_f32(0.0f);
+    float32x4_t sum12 = vdupq_n_f32(0.0f);
+    float32x4_t sum13 = vdupq_n_f32(0.0f);
+
+    for (int blk = 0; blk < nb; ++blk) {
+        i2_s_packed_pair p01 = i2_s_pack_weight_pair(x0 + blk * 32, x1 + blk * 32);
+        i2_s_packed_pair p23 = i2_s_pack_weight_pair(x2 + blk * 32, x3 + blk * 32);
+
+        for (int k = 0; k < 4; ++k) {
+            const size_t            offset = (size_t) (blk * 4 + k) * GGML_I2_S_PACKED4_BLOCK_BYTES;
+            const i2_s_mmla_operand l01    = i2_s_unpack_weight_pair(p01);
+            const i2_s_mmla_operand l23    = i2_s_unpack_weight_pair(p23);
+
+            // Activation rows 0, 1.
+            {
+                i2_s_prepacked_pair a;
+                memcpy(&a, group0 + offset, sizeof(a));
+                sum00 = vmlaq_f32(sum00, vcvtq_f32_s32(i2_s_mmla_tile(l01, a.operand)), a.scales);
+                sum10 = vmlaq_f32(sum10, vcvtq_f32_s32(i2_s_mmla_tile(l23, a.operand)), a.scales);
+            }
+            // Activation rows 2, 3.
+            {
+                i2_s_prepacked_pair a;
+                memcpy(&a, group0 + offset + sizeof(a), sizeof(a));
+                sum01 = vmlaq_f32(sum01, vcvtq_f32_s32(i2_s_mmla_tile(l01, a.operand)), a.scales);
+                sum11 = vmlaq_f32(sum11, vcvtq_f32_s32(i2_s_mmla_tile(l23, a.operand)), a.scales);
+            }
+            // Activation rows 4, 5.
+            {
+                i2_s_prepacked_pair a;
+                memcpy(&a, group1 + offset, sizeof(a));
+                sum02 = vmlaq_f32(sum02, vcvtq_f32_s32(i2_s_mmla_tile(l01, a.operand)), a.scales);
+                sum12 = vmlaq_f32(sum12, vcvtq_f32_s32(i2_s_mmla_tile(l23, a.operand)), a.scales);
+            }
+            // Activation rows 6, 7.
+            {
+                i2_s_prepacked_pair a;
+                memcpy(&a, group1 + offset + sizeof(a), sizeof(a));
+                sum03 = vmlaq_f32(sum03, vcvtq_f32_s32(i2_s_mmla_tile(l01, a.operand)), a.scales);
+                sum13 = vmlaq_f32(sum13, vcvtq_f32_s32(i2_s_mmla_tile(l23, a.operand)), a.scales);
+            }
+
+            p01 = i2_s_next_plane(p01);
+            p23 = i2_s_next_plane(p23);
+        }
+    }
+
+    i2_s_store_tile(s, bs, sum00);
+    i2_s_store_tile(s + 2 * bs, bs, sum01);
+    i2_s_store_tile(s + 4 * bs, bs, sum02);
+    i2_s_store_tile(s + 6 * bs, bs, sum03);
+    i2_s_store_tile(s + 2, bs, sum10);
+    i2_s_store_tile(s + 2 * bs + 2, bs, sum11);
+    i2_s_store_tile(s + 4 * bs + 2, bs, sum12);
+    i2_s_store_tile(s + 6 * bs + 2, bs, sum13);
+}
+#endif  // __ARM_FEATURE_MATMUL_INT8
+
 void ggml_vec_dot_i2_s_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = 128;
     const int nb = n / qk;
 
     assert(n % qk == 0);
+
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+
+    assert(nrc == 1 || nrc == 2 || nrc == 4);
+
+    if (nrc == 4) {
+        const uint8_t * x0 = (const uint8_t *) vx;
+        const uint8_t * x1 = x0 + bx;
+        const uint8_t * x2 = x0 + 2 * bx;
+        const uint8_t * x3 = x0 + 3 * bx;
+
+        const block_q8_0 * y0 = (const block_q8_0 *) vy;
+
+        const block_q8_0 * y1 = (const block_q8_0 *) ((const uint8_t *) vy + by);
+
+        const block_q8_0 * y2 = (const block_q8_0 *) ((const uint8_t *) vy + 2 * by);
+
+        const block_q8_0 * y3 = (const block_q8_0 *) ((const uint8_t *) vy + 3 * by);
+
+        // Four independent 2x2 output tiles.
+        float32x4_t sum00 = vdupq_n_f32(0.0f);
+        float32x4_t sum01 = vdupq_n_f32(0.0f);
+        float32x4_t sum10 = vdupq_n_f32(0.0f);
+        float32x4_t sum11 = vdupq_n_f32(0.0f);
+
+        for (int blk = 0; blk < nb; ++blk) {
+            i2_s_packed_pair p01 = i2_s_pack_weight_pair(x0 + blk * 32, x1 + blk * 32);
+
+            i2_s_packed_pair p23 = i2_s_pack_weight_pair(x2 + blk * 32, x3 + blk * 32);
+
+            for (int k = 0; k < 4; ++k) {
+                const int idx = blk * 4 + k;
+
+                const i2_s_mmla_operand l01 = i2_s_unpack_weight_pair(p01);
+
+                const i2_s_mmla_operand l23 = i2_s_unpack_weight_pair(p23);
+
+                const i2_s_mmla_operand r01 = i2_s_pack_activation_pair(&y0[idx], &y1[idx]);
+
+                const i2_s_mmla_operand r23 = i2_s_pack_activation_pair(&y2[idx], &y3[idx]);
+
+                const float32x4_t d01 = i2_s_activation_scales(&y0[idx], &y1[idx]);
+
+                const float32x4_t d23 = i2_s_activation_scales(&y2[idx], &y3[idx]);
+
+                // W0,W1 x A0,A1
+                sum00 = vmlaq_f32(sum00, vcvtq_f32_s32(i2_s_mmla_tile(l01, r01)), d01);
+
+                // W0,W1 x A2,A3
+                sum01 = vmlaq_f32(sum01, vcvtq_f32_s32(i2_s_mmla_tile(l01, r23)), d23);
+
+                // W2,W3 x A0,A1
+                sum10 = vmlaq_f32(sum10, vcvtq_f32_s32(i2_s_mmla_tile(l23, r01)), d01);
+
+                // W2,W3 x A2,A3
+                sum11 = vmlaq_f32(sum11, vcvtq_f32_s32(i2_s_mmla_tile(l23, r23)), d23);
+
+                p01 = i2_s_next_plane(p01);
+                p23 = i2_s_next_plane(p23);
+            }
+        }
+
+        i2_s_store_tile(s, bs, sum00);
+        i2_s_store_tile(s + 2 * bs, bs, sum01);
+        i2_s_store_tile(s + 2, bs, sum10);
+        i2_s_store_tile(s + 2 * bs + 2, bs, sum11);
+
+        return;
+    }
+
+    if (nrc == 2) {
+        const uint8_t * x0 = (const uint8_t *) vx;
+        const uint8_t * x1 = x0 + bx;
+
+        const block_q8_0 * y0 = (const block_q8_0 *) vy;
+
+        const block_q8_0 * y1 = (const block_q8_0 *) ((const uint8_t *) vy + by);
+
+        const int8x16_t one  = vdupq_n_s8(1);
+        float32x4_t     sumv = vdupq_n_f32(0.0f);
+
+        for (int blk = 0; blk < nb; ++blk) {
+            const uint8x16_t a0 = vld1q_u8(x0 + blk * 32);
+            const uint8x16_t a1 = vld1q_u8(x0 + blk * 32 + 16);
+
+            const uint8x16_t b0 = vld1q_u8(x1 + blk * 32);
+            const uint8x16_t b1 = vld1q_u8(x1 + blk * 32 + 16);
+
+            // Interleave packed weights BEFORE unpacking.
+            uint8x16_t p0 = vreinterpretq_u8_u64(vzip1q_u64(vreinterpretq_u64_u8(a0), vreinterpretq_u64_u8(b0)));
+
+            uint8x16_t p1 = vreinterpretq_u8_u64(vzip2q_u64(vreinterpretq_u64_u8(a0), vreinterpretq_u64_u8(b0)));
+
+            uint8x16_t p2 = vreinterpretq_u8_u64(vzip1q_u64(vreinterpretq_u64_u8(a1), vreinterpretq_u64_u8(b1)));
+
+            uint8x16_t p3 = vreinterpretq_u8_u64(vzip2q_u64(vreinterpretq_u64_u8(a1), vreinterpretq_u64_u8(b1)));
+
+            for (int k = 0; k < 4; ++k) {
+                const int8x16_t l0 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p0, 6)), one);
+
+                const int8x16_t l1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p1, 6)), one);
+
+                const int8x16_t l2 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p2, 6)), one);
+
+                const int8x16_t l3 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(p3, 6)), one);
+
+                const block_q8_0 * ya = &y0[blk * 4 + k];
+                const block_q8_0 * yb = &y1[blk * 4 + k];
+
+                const int32x4_t acc = ggml_i2_s_mmla_32(l0, l1, l2, l3, ya, yb);
+
+                const float da = GGML_CPU_FP16_TO_FP32(ya->d);
+                const float db = GGML_CPU_FP16_TO_FP32(yb->d);
+
+                const float scales[4] = { da, db, da, db };
+
+                sumv = vmlaq_f32(sumv, vcvtq_f32_s32(acc), vld1q_f32(scales));
+
+                p0 = vshlq_n_u8(p0, 2);
+                p1 = vshlq_n_u8(p1, 2);
+                p2 = vshlq_n_u8(p2, 2);
+                p3 = vshlq_n_u8(p3, 2);
+            }
+        }
+
+        const float32x4_t reordered = vzip1q_f32(sumv, vextq_f32(sumv, sumv, 2));
+
+        vst1_f32(s, vget_low_f32(reordered));
+        vst1_f32(s + bs, vget_high_f32(reordered));
+
+        return;
+    }
+
+#else
+
     assert(nrc == 1);
+
+#endif
+
     UNUSED(nrc);
     UNUSED(bx);
     UNUSED(by);
