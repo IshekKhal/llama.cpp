@@ -15,6 +15,33 @@
 extern "C" {
 #endif
 
+// I2_S 4x4 activation packing (80 bytes per pair per Q8_0 block).
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+#    define GGML_I2_S_PACKED4_BLOCK_BYTES 160
+
+void ggml_i2_s_pack_activations4(int n, const void * vy, size_t by, void * packed);
+
+void ggml_vec_dot_i2_s_q8_0_packed4(int          n,
+                                    float *      s,
+                                    size_t       bs,
+                                    const void * vx,
+                                    size_t       bx,
+                                    const void * vy,
+                                    size_t       by,
+                                    const void * packed);
+
+// Four weight rows x eight activation rows, using two PACKED4 groups.
+void ggml_vec_dot_i2_s_q8_0_packed4x8(int          n,
+                                      float *      s,
+                                      size_t       bs,
+                                      const void * vx,
+                                      size_t       bx,
+                                      const void * vy,
+                                      size_t       by,
+                                      const void * packed,
+                                      size_t       group_size);
+#endif
+
 struct ggml_compute_params {
     // ith = thread index, nth = number of threads
     int ith, nth;

@@ -244,11 +244,15 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .nrows                    = 1,
     },
     [GGML_TYPE_I2_S] = {
-        .from_float               = quantize_row_i2_s,
-        .vec_dot                  = ggml_vec_dot_i2_s_q8_0,
-        .vec_dot_type             = GGML_TYPE_Q8_0,
-        .nrows                    = 1,
-    },
+        .from_float   = quantize_row_i2_s,
+        .vec_dot      = ggml_vec_dot_i2_s_q8_0,
+        .vec_dot_type = GGML_TYPE_Q8_0,
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+        .nrows        = 4,
+#else
+        .nrows        = 1,
+#endif
+},
     [GGML_TYPE_Q4_0] = {
         .from_float               = quantize_row_q4_0,
         .vec_dot                  = ggml_vec_dot_q4_0_q8_0,
@@ -1174,6 +1178,30 @@ void ggml_set_f32_nd(const struct ggml_tensor * tensor, int i0, int i1, int i2, 
 
 // ggml_compute_forward_mul_mat
 
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+// The original Q8_0 buffer stays intact for all fallback paths.
+static bool ggml_i2_s_packed4_eligible(const struct ggml_tensor * dst) {
+    const struct ggml_tensor * a = dst->src[0];
+    const struct ggml_tensor * b = dst->src[1];
+    return a->type == GGML_TYPE_I2_S && b->type == GGML_TYPE_F32 && a->ne[2] == 1 && a->ne[3] == 1 && b->ne[2] == 1 &&
+           b->ne[3] == 1 && a->ne[1] >= 4 && b->ne[1] >= 4 && b->ne[0] % 128 == 0 && b->ne[0] <= INT_MAX &&
+           ggml_is_contiguous(b);
+}
+
+static size_t ggml_i2_s_packed4_group_size(const struct ggml_tensor * b) {
+    return (size_t) (b->ne[0] / 32) * GGML_I2_S_PACKED4_BLOCK_BYTES;
+}
+
+static size_t ggml_i2_s_packed4_offset(int nth, struct ggml_tensor * dst) {
+    const size_t raw = ggml_row_size(GGML_TYPE_Q8_0, ggml_nelements(dst->src[1]));
+    return GGML_PAD(GGML_PAD(raw, 64) + ggml_tiled_wdata_size(nth, dst), 64);
+}
+
+static size_t ggml_i2_s_packed4_size(const struct ggml_tensor * b) {
+    return (size_t) (b->ne[1] / 4) * ggml_i2_s_packed4_group_size(b);
+}
+#endif
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1217,13 +1245,30 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
     const size_t src1_col_stride = src1_cont || src1->type != vec_dot_type ? row_size : nb11;
 
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+    const bool      packed4 = num_rows_per_vec_dot == 4 && !params->use_ref && ggml_i2_s_packed4_eligible(dst);
+    const uint8_t * packed_base =
+        packed4 ? (const uint8_t *) params->wdata + ggml_i2_s_packed4_offset(params->nth, dst) : NULL;
+    const size_t packed_group_size = packed4 ? ggml_i2_s_packed4_group_size(src1) : 0;
+#endif
+
     // attempt to reduce false-sharing (does not seem to make a difference)
-    // 16 * 2, accounting for mmla kernels
-    float tmp[32];
+    // 16 weight rows x up to 8 activation rows for the packed4x8 path.
+    float tmp[128];
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
-            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
+            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end;) {
+                // Keep the registered square vec_dot ABI unchanged. Only the
+                // packed 2D I2_S path may consume two adjacent groups of four.
+                int64_t activation_rows = num_rows_per_vec_dot;
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+                const bool packed4x8 =
+                    packed4 && ir1 % 4 == 0 && MIN(iir1 + blck_1, ir1_end) - ir1 >= 8 && ne11 - ir1 >= 8;
+                if (packed4x8) {
+                    activation_rows = 8;
+                }
+#endif
                 const int64_t i13 = (ir1 / (ne12 * ne1));
                 const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
                 const int64_t i11 = (ir1 - i13 * ne12 * ne1 - i12 * ne1);
@@ -1253,14 +1298,29 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 //}
 
                 for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += num_rows_per_vec_dot) {
-                    vec_dot(ne00, &tmp[ir0 - iir0], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+                    if (packed4x8) {
+                        ggml_vec_dot_i2_s_q8_0_packed4x8(
+                            ne00, &tmp[ir0 - iir0], 16, src0_row + ir0 * nb01, nb01, src1_col, src1_col_stride,
+                            packed_base + (size_t) (ir1 / 4) * packed_group_size, packed_group_size);
+                    } else if (packed4 && ir1 % 4 == 0) {
+                        ggml_vec_dot_i2_s_q8_0_packed4(ne00, &tmp[ir0 - iir0], 16, src0_row + ir0 * nb01, nb01,
+                                                       src1_col, src1_col_stride,
+                                                       packed_base + (size_t) (ir1 / 4) * packed_group_size);
+                    } else
+#endif
+                    {
+                        vec_dot(ne00, &tmp[ir0 - iir0], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01,
+                                (num_rows_per_vec_dot > 1 ? nb01 : 0), src1_col,
+                                (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
+                    }
                 }
 
                 if (src0->type == GGML_TYPE_I2_S) {
                     const float * scale_ptr = (const float *)((const uint8_t *)src0->data + (src0->ne[0] * src0->ne[1] / 4));
                     const float i2_scale = scale_ptr[0];
                     const int count = (int)(MIN(iir0 + blck_0, ir0_end) - iir0);
-                    for (int cn = 0; cn < num_rows_per_vec_dot; ++cn) {
+                    for (int cn = 0; cn < activation_rows; ++cn) {
                         float * t = tmp + (cn * 16);
                         for (int k = 0; k < count; ++k) {
                             t[k] *= i2_scale;
@@ -1268,9 +1328,10 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                     }
                 }
 
-                for (int cn = 0; cn < num_rows_per_vec_dot; ++cn) {
+                for (int cn = 0; cn < activation_rows; ++cn) {
                     memcpy(&dst_col[iir0 + cn * nb1 / nb0], tmp + (cn * 16), (MIN(iir0 + blck_0, ir0_end) - iir0) * sizeof(float));
                 }
+                ir1 += activation_rows;
             }
         }
     }
@@ -1301,7 +1362,9 @@ void ggml_compute_forward_mul_mat(
 
     enum ggml_type           const vec_dot_type         = type_traits_cpu[src0->type].vec_dot_type;
     ggml_from_float_t        const from_float           = type_traits_cpu[vec_dot_type].from_float;
-    int64_t                  const vec_dot_num_rows     = type_traits_cpu[src0->type].nrows;
+
+    const int64_t vec_dot_num_rows =
+        params->use_ref && src0->type == GGML_TYPE_I2_S ? 1 : type_traits_cpu[src0->type].nrows;
 
     GGML_ASSERT(ne0 == ne01);
     GGML_ASSERT(ne1 == ne11);
@@ -1407,6 +1470,25 @@ UseGgmlGemm1:;
 
     ggml_barrier(params->threadpool);
 
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+    if (!params->use_ref && ggml_i2_s_packed4_eligible(dst)) {
+        const size_t offset = ggml_i2_s_packed4_offset(nth, dst);
+        const size_t bytes  = ggml_i2_s_packed4_size(src1);
+        GGML_ASSERT(offset <= params->wsize && bytes <= params->wsize - offset);
+        uint8_t *       packed     = (uint8_t *) params->wdata + offset;
+        const size_t    group_size = ggml_i2_s_packed4_group_size(src1);
+        const size_t    raw_stride = ggml_row_size(GGML_TYPE_Q8_0, ne10);
+        const uint8_t * raw        = (const uint8_t *) params->wdata;
+
+        for (int64_t g = ith; g < ne11 / 4; g += nth) {
+            ggml_i2_s_pack_activations4(ne10, raw + (size_t) g * 4 * raw_stride, raw_stride,
+                                        packed + (size_t) g * group_size);
+        }
+        // Every thread must see the completed shared activation buffer.
+        ggml_barrier(params->threadpool);
+    }
+#endif
+
 #if GGML_USE_LLAMAFILE
     if (!params->use_ref && src1->type != vec_dot_type) {
         const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
@@ -1477,15 +1559,54 @@ UseGgmlGemm2:;
         const int64_t ir1_start = dr1 * ith1;
         const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
-        // dot kernels can handle 1 row and col at a time, but mmla kernels can process 2 rows and cols
-        int64_t num_rows_per_vec_dot = vec_dot_num_rows;
+        // dot kernels can handle 1 row and col at a time, but mmla kernels can process 2 or 4 rows and cols
+        // now we adaptively chunking by as most 4x4 chunks with 2x2 and 1x1 when needed
+        if (src0->type == GGML_TYPE_I2_S && vec_dot_num_rows == 4 && ne11 >= 2) {
+            // Process each activation slice independently,
+            // without crossing higher-dimensional boundaries.
+            for (int64_t y = ir1_start; y < ir1_end;) {
+                const int64_t slice_end = MIN(ir1_end, y + ne11 - (y % ne11));
 
-        // these checks are needed to avoid crossing dim1 boundaries
-        // can be optimized, but the logic would become more complicated, so keeping it like this for simplicity
-        if ((nr0 % 2 != 0) || (ne11 % 2 != 0) || ((ir0_end - ir0_start) % 2 != 0) || ((ir1_end - ir1_start) % 2 != 0)) {
-            num_rows_per_vec_dot = 1;
+                while (y < slice_end) {
+                    const int64_t remaining_y = slice_end - y;
+
+                    const int64_t tile_y = remaining_y >= 4 ? 4 : remaining_y >= 2 ? 2 : 1;
+
+                    const int64_t y_end = y + (remaining_y / tile_y) * tile_y;
+
+                    for (int64_t x = ir0_start; x < ir0_end;) {
+                        const int64_t remaining_x = ir0_end - x;
+
+                        const int64_t tile_x = remaining_x >= 4 ? 4 : remaining_x >= 2 ? 2 : 1;
+
+                        const int64_t x_end = x + (remaining_x / tile_x) * tile_x;
+
+                        // Both rectangle dimensions are divisible
+                        // by the selected microkernel size.
+                        const int64_t nrows = MIN(tile_x, tile_y);
+
+                        ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, nrows, x, x_end, y, y_end);
+
+                        x = x_end;
+                    }
+
+                    y = y_end;
+                }
+            }
+
+        } else {
+            // Preserve the original scheduling behavior
+            // for other quantization types and architectures.
+            int64_t num_rows_per_vec_dot = vec_dot_num_rows;
+
+            if ((nr0 % 2 != 0) || (ne11 % 2 != 0) || ((ir0_end - ir0_start) % 2 != 0) ||
+                ((ir1_end - ir1_start) % 2 != 0)) {
+                num_rows_per_vec_dot = 1;
+            }
+
+            ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end,
+                                                   ir1_start, ir1_end);
         }
-        ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
 
         if (nth >= nchunk0 * nchunk1) {
             break;
@@ -2913,6 +3034,11 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+                        if (ggml_i2_s_packed4_eligible(node)) {
+                            cur = ggml_i2_s_packed4_offset(n_tasks, node) + ggml_i2_s_packed4_size(node->src[1]);
+                        }
+#endif
                     } break;
                 case GGML_OP_MUL_MAT_ID:
                     {
